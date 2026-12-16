@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """YT-DL Easy Py: cross-platform interactive frontend for yt-dlp."""
 from __future__ import annotations
-import argparse, os, re, shlex, shutil, subprocess, sys
+import argparse, json, os, re, shlex, shutil, subprocess, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP, VERSION = "YT-DL Easy Py", "1.2.0"
+APP, VERSION = "YT-DL Easy Py", "1.3.0"
 
 class UI:
     def __init__(self, color=True):
@@ -70,79 +70,276 @@ def read_urls(path):
     with path.open(encoding="utf-8-sig") as f:
         return [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
 
-def show_formats(exe, url, ui):
-    """Print yt-dlp's original format table, adding color without changing columns."""
-    result = run([exe, "--no-warnings", "-F", url], capture=True)
-    output = result.stdout or ""
-    if not output:
-        ui.warn("yt-dlp did not return a format list.")
-        return
+def fetch_video_info(exe, url, ui):
+    """Fetch one video's metadata as JSON so stream selection is reliable."""
+    command = [exe, "--no-warnings", "--no-playlist", "--dump-single-json", "--skip-download", url]
+    try:
+        result = subprocess.run(
+            command,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as exc:
+        ui.error(f"Could not retrieve format information: {exc}")
+        return None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        ui.error("yt-dlp could not retrieve video information.")
+        if detail:
+            print(detail[-1800:])
+        return None
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        ui.error(f"Could not parse yt-dlp's JSON format information: {exc}")
+        detail = (result.stderr or result.stdout or "").strip()
+        if detail:
+            print(detail[-1800:])
+        return None
+    if not isinstance(data, dict):
+        ui.error("yt-dlp returned an unexpected video information structure.")
+        return None
+    return data
 
-    print("\nFormat colors:")
-    print("  Original/default audio: green")
-    print("  AV1 (av01): magenta | H.264 (avc1): blue | VP9: cyan")
-    print("\nAvailable formats (original yt-dlp columns and IDs):\n")
 
-    for line in output.splitlines():
-        # Never prepend labels, symbols, or padding: even one extra character can
-        # force yt-dlp's already aligned columns to wrap in narrow terminals.
-        if re.search(r"(?i)\b(original|default)\b", line) and re.search(r"(?i)audio", line):
-            print(ui.p(line, "1;32"))
-        elif re.search(r"(?i)av01(?:\.[\w.]+)?", line):
-            print(ui.p(line, "1;35"))
-        elif re.search(r"(?i)avc1(?:\.[\w.]+)?", line):
-            print(ui.p(line, "1;34"))
-        elif re.search(r"(?i)\bvp9(?:\.[\w.]+)?", line):
-            print(ui.p(line, "1;36"))
-        else:
-            print(line)
-    if result.returncode:
-        ui.warn(f"yt-dlp returned code {result.returncode} while listing formats.")
+def _stream_is_missing(codec):
+    return codec is None or str(codec).strip().lower() in {"", "none"}
 
 
-def ask_format_id(label, default):
-    """Ask for one stream format ID/expression, never a VIDEO+AUDIO pair."""
+def get_stream_formats(info, stream_type):
+    """Return strictly audio-only or video-only formats, never mixed A/V files."""
+    formats = info.get("formats") or []
+    selected = []
+    for item in formats:
+        if not isinstance(item, dict) or item.get("format_id") is None:
+            continue
+        has_video = not _stream_is_missing(item.get("vcodec"))
+        has_audio = not _stream_is_missing(item.get("acodec"))
+        if stream_type == "audio" and has_audio and not has_video:
+            selected.append(item)
+        elif stream_type == "video" and has_video and not has_audio:
+            selected.append(item)
+    return selected
+
+
+def _format_size(value):
+    if not isinstance(value, (int, float)) or value <= 0:
+        return "—"
+    amount = float(value)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if amount < 1024 or unit == "GiB":
+            return f"{amount:.1f}{unit}"
+        amount /= 1024
+    return "—"
+
+
+def _format_rate(value):
+    if not isinstance(value, (int, float)) or value <= 0:
+        return "—"
+    return f"{value:.0f}k"
+
+
+def _short(value, width):
+    value = str(value or "—").replace("\n", " ").replace("\r", " ")
+    if len(value) > width:
+        return value[:max(1, width - 1)] + "…"
+    return value
+
+
+def _audio_track_tag(fmt):
+    evidence = " ".join(str(fmt.get(key) or "") for key in ("format_note", "format", "language"))
+    has_original = bool(re.search(r"(?i)\boriginal\b", evidence))
+    has_default = bool(re.search(r"(?i)\bdefault\b", evidence))
+    if has_original and has_default:
+        return "ORIG+DEF"
+    if has_original:
+        return "ORIGINAL"
+    if has_default:
+        return "DEFAULT"
+    return ""
+
+
+def _is_original_audio(fmt):
+    return bool(_audio_track_tag(fmt))
+
+
+def _language_label(value):
+    """Make common BCP-47 language tags readable; preserve unknown tags verbatim."""
+    if not value:
+        return "Unknown"
+    value = str(value)
+    known = {
+        "ru": "Russian", "en": "English", "en-us": "English (US)",
+        "en-gb": "English (UK)", "en-au": "English (Australia)",
+        "uk": "Ukrainian", "de": "German", "fr": "French",
+        "es": "Spanish", "it": "Italian", "pt": "Portuguese",
+        "pt-br": "Portuguese (Brazil)", "ja": "Japanese",
+        "ko": "Korean", "zh": "Chinese", "zh-cn": "Chinese (Simplified)",
+        "zh-tw": "Chinese (Traditional)", "pl": "Polish", "tr": "Turkish",
+        "nl": "Dutch", "ar": "Arabic", "hi": "Hindi", "und": "Unknown",
+    }
+    return known.get(value.lower(), value)
+
+
+def _video_codec_label(codec):
+    codec = str(codec or "unknown")
+    low = codec.lower()
+    if "av01" in low or "av1" in low:
+        return "AV1", "1;35"
+    if "avc1" in low or "h264" in low or "h.264" in low:
+        return "H.264", "1;34"
+    if re.search(r"vp0?9", low):
+        return "VP9", "1;36"
+    return codec, None
+
+
+def _audio_codec_label(codec):
+    codec = str(codec or "unknown")
+    low = codec.lower()
+    if "mp4a" in low or "aac" in low:
+        return "AAC", None
+    if "opus" in low:
+        return "Opus", None
+    if "vorbis" in low:
+        return "Vorbis", None
+    if "mp3" in low:
+        return "MP3", None
+    return codec, None
+
+
+def display_stream_formats(formats, stream_type, ui):
+    """Print a compact aligned table derived from JSON metadata."""
+    if stream_type == "audio":
+        print("\nAudio-only formats")
+        print(ui.p("ID        EXT    LANGUAGE             TAG        CH  SIZE      RATE    CODEC", "1;36"))
+        print("-" * 91)
+        for fmt in formats:
+            fmt_id = _short(fmt.get("format_id"), 9)
+            ext = _short(fmt.get("ext"), 5)
+            language = _short(_language_label(fmt.get("language") or fmt.get("format_note")), 20)
+            tag = _audio_track_tag(fmt)
+            original = bool(tag)
+            channels = fmt.get("audio_channels") or "—"
+            size = _format_size(fmt.get("filesize") or fmt.get("filesize_approx"))
+            rate = _format_rate(fmt.get("abr") or fmt.get("tbr"))
+            codec, _ = _audio_codec_label(fmt.get("acodec"))
+            line = f"{fmt_id:<9} {ext:<5} {language:<20} {tag:<10} {str(channels):>3} {size:>9} {rate:>7} {_short(codec, 14)}"
+            print(ui.p(line, "1;32") if original else line)
+        print("\nGreen rows are audio tracks yt-dlp marks as original/default.")
+    else:
+        print("\nVideo-only formats")
+        print(ui.p("ID        EXT    RESOLUTION     FPS  SIZE       RATE    VIDEO CODEC", "1;36"))
+        print("-" * 83)
+        for fmt in formats:
+            fmt_id = _short(fmt.get("format_id"), 9)
+            ext = _short(fmt.get("ext"), 5)
+            resolution = fmt.get("resolution")
+            if not resolution or resolution == "未知":
+                width, height = fmt.get("width"), fmt.get("height")
+                resolution = f"{width}x{height}" if width and height else "—"
+            fps = fmt.get("fps")
+            fps_text = f"{fps:g}" if isinstance(fps, (int, float)) else "—"
+            size = _format_size(fmt.get("filesize") or fmt.get("filesize_approx"))
+            rate = _format_rate(fmt.get("vbr") or fmt.get("tbr"))
+            codec, color = _video_codec_label(fmt.get("vcodec"))
+            line = f"{fmt_id:<9} {ext:<5} {_short(resolution, 14):<14} {fps_text:>4} {size:>9} {rate:>7} {_short(codec, 18)}"
+            print(ui.p(line, color) if color else line)
+        print("\nCodec colors: AV1 = magenta, H.264 = blue, VP9 = cyan.")
+
+
+def ask_stream_id(label, formats, default=None):
+    """Require a listed format ID, or return a documented default when allowed."""
+    valid_ids = {str(item.get("format_id")) for item in formats}
     while True:
-        value = input(f"{label} [{default}]: ").strip()
-        if not value:
+        suffix = f" [{default}]" if default else ""
+        value = input(f"{label}{suffix} (or Q to cancel): ").strip()
+        if not value and default:
             return default
-        if any(ch.isspace() for ch in value) or "+" in value:
-            print("Enter one format ID/expression only; do not combine audio and video here.")
-            continue
-        if value.startswith("-"):
-            print("A format expression cannot start with '-'.")
-            continue
-        return value
+        if value.lower() in {"q", "quit", "cancel"}:
+            return None
+        if value in valid_ids:
+            return value
+        if not value:
+            print("A format ID is required. Choose one of the IDs listed above.")
+        else:
+            print("Unknown format ID. Enter one of the IDs listed above.")
 
 
-def select_format(exe, url, ui):
+def select_format(exe, url, ui, allow_manual=True):
     print("\nFormat options")
     print("  1) Best available video + audio (automatic; recommended)")
     print("  2) Choose video and audio formats separately")
     print("  3) Best single-file format (no merging)")
     print("  4) Best video + audio, prefer MP4 container")
-    print("  5) Audio only")
-    print("  6) Extract audio to MP3")
-    print("  7) Video only")
+    print("  5) Audio only (choose an audio stream)")
+    print("  6) Extract selected audio stream to MP3")
+    print("  7) Video only (choose a video stream)")
+    if not allow_manual:
+        print("  Note: playlist / URL-list mode uses automatic stream selection per item.")
     c = choice("Select format [1]: ", set("1234567"), "1")
 
     mapping = {
         "1": (["-f", "bv*+ba/b"], "Best available video + audio"),
         "3": (["-f", "b"], "Best single-file format"),
         "4": (["-f", "bv*+ba/b", "--merge-output-format", "mp4"], "Best video + audio (MP4)"),
-        "5": (["-f", "bestaudio/best"], "Audio only"),
-        "6": (["-f", "bestaudio/best", "-x", "--audio-format", "mp3"], "Audio to MP3"),
-        "7": (["-f", "bestvideo"], "Video only"),
     }
-    if c != "2":
+    if c in mapping:
         return mapping[c]
 
-    show_formats(exe, url, ui)
-    print("\nEnter the video stream and audio stream separately.")
-    print("Use the format IDs shown above. Press Enter to use the best available stream.")
-    video_id = ask_format_id("Video format ID", "bestvideo*")
-    audio_id = ask_format_id("Audio format ID", "bestaudio")
-    return ["-f", f"{video_id}+{audio_id}/best"], f"Video {video_id} + audio {audio_id}"
+    # A stream ID is meaningful only for one specific video. In playlists, each
+    # entry can expose different IDs, so yt-dlp must select a suitable stream per item.
+    if not allow_manual:
+        automatic = {
+            "2": (["-f", "bv*+ba/b"], "Best video + audio (automatic per item)"),
+            "5": (["-f", "bestaudio"], "Best audio stream (automatic per item)"),
+            "6": (["-f", "bestaudio", "-x", "--audio-format", "mp3"], "Best audio to MP3 (automatic per item)"),
+            "7": (["-f", "bestvideo"], "Best video stream (automatic per item)"),
+        }
+        return automatic[c]
+
+    info = fetch_video_info(exe, url, ui)
+    if not info:
+        return None, None
+
+    if c == "2":
+        video_formats = get_stream_formats(info, "video")
+        audio_formats = get_stream_formats(info, "audio")
+        if not video_formats or not audio_formats:
+            ui.error("Could not find both video-only and audio-only formats for this video.")
+            return None, None
+        display_stream_formats(video_formats, "video", ui)
+        video_id = ask_stream_id("Video format ID", video_formats, default="bestvideo")
+        if video_id is None:
+            ui.info("Format selection cancelled.")
+            return None, None
+        display_stream_formats(audio_formats, "audio", ui)
+        audio_id = ask_stream_id("Audio format ID", audio_formats, default="bestaudio")
+        if audio_id is None:
+            ui.info("Format selection cancelled.")
+            return None, None
+        return ["-f", f"{video_id}+{audio_id}"], f"Video {video_id} + audio {audio_id}"
+
+    stream_type = "audio" if c in {"5", "6"} else "video"
+    formats = get_stream_formats(info, stream_type)
+    if not formats:
+        ui.error(f"No {stream_type}-only formats were found for this video.")
+        ui.info("Try updating yt-dlp. You can also inspect the available formats with: yt-dlp -F URL")
+        return None, None
+    display_stream_formats(formats, stream_type, ui)
+    selected_id = ask_stream_id("Audio format ID" if stream_type == "audio" else "Video format ID", formats)
+    if selected_id is None:
+        ui.info("Format selection cancelled.")
+        return None, None
+
+    if c == "5":
+        return ["-f", selected_id], f"Audio only (format {selected_id})"
+    if c == "6":
+        return ["-f", selected_id, "-x", "--audio-format", "mp3"], f"Audio to MP3 (format {selected_id})"
+    return ["-f", selected_id], f"Video only (format {selected_id})"
 
 def run_session(a, ui):
     exe=resolve_exe(a.exe)
@@ -182,12 +379,16 @@ def run_session(a, ui):
     if len(urls)>1: playlist_mode=True
     single_video=len(urls)==1 and not playlist_mode
     if single_video:
-        print("\nAvailable formats:"); show_formats(exe, urls[0], ui)
-        fmt,label=select_format(exe,urls[0],ui)
+        fmt,label=select_format(exe, urls[0], ui, allow_manual=True)
     else:
         print("\nPlaylist / URL-list mode: the chosen format rule applies to every item.")
-        if yes_no("Customize the format?",default=True): fmt,label=select_format(exe,urls[0],ui)
-        else: fmt,label=["-f","bv*+ba/b"],"Best quality"
+        if yes_no("Customize the format?",default=True):
+            fmt,label=select_format(exe, urls[0], ui, allow_manual=False)
+        else:
+            fmt,label=["-f","bv*+ba/b"],"Best quality"
+    if not fmt or not label:
+        ui.info("Download cancelled before starting.")
+        return 0
     count=f"{len(urls)} URL(s)" if file_mode or len(urls)>1 else "the selected video/playlist"
     if not yes_no(f"Start downloading {count} using '{label}'?",True): ui.info("Cancelled."); return 0
     cmd=[exe,"--no-mtime","--embed-metadata"]

@@ -13,15 +13,18 @@ YT-DL Easy Py makes common video and playlist downloads easier to configure with
 - Read multiple URLs from a UTF-8 text file (one URL per line; blank lines and lines beginning with `#` are ignored).
 - Format-list highlighting to make codec and audio-language choices easier to scan:
   - Audio tracks explicitly marked `original` or `default` by yt-dlp are highlighted.
-  - Video formats using AV1 (`av01`), H.264 (`avc1`), and VP9 (`vp9`) receive distinct labels.
-  - The original yt-dlp format rows and format IDs remain visible and unchanged. The original/default marker is shown only when yt-dlp exposes that designation in its format-list output; the script does not guess which language is original.
+  - Video formats using AV1 (`av01`), H.264 (`avc1`), and VP9 (`vp9`/`vp09`) receive distinct colors.
+  - For manual stream selection, format metadata is read from yt-dlp's JSON output and displayed in separate, aligned audio-only and video-only tables. Audio tracks marked `original` or `default` are highlighted in green; AV1, H.264, and VP9 video codecs use distinct colors.
+- The script does not infer an original language: it highlights only original/default designations supplied by yt-dlp.
 - After each session, choose whether to start another download; the default is **No** (press Enter to exit).
 - Interactive format choices:
   - Best available video and audio streams (automatic selection).
-  - Choose video and audio format IDs separately, with best-available defaults.
+  - Choose video and audio format IDs separately from structured stream lists.
   - Best single-file format without merging.
   - Best quality with MP4 as the preferred merge container.
-  - Audio only, audio extracted to MP3, or video only.
+  - **Audio only:** choose an exact audio-only stream by format ID, with language and original/default information visible.
+  - **Audio to MP3:** choose the exact audio-only stream first, then convert that selected stream to MP3.
+  - **Video only:** choose an exact video-only stream by format ID, with resolution, frame rate, size, bitrate, and codec visible.
 - Confirmation prompts default to **Yes**; press Enter to accept.
 - Configurable output directory, optional Desktop output folder, FFmpeg path, and extra yt-dlp arguments.
 - Uses argument-safe process execution rather than shell command strings.
@@ -79,6 +82,16 @@ python3 yt_dl_easy.py
 ```
 
 Enter a video URL, playlist URL, or path to a text file containing URLs. Follow the interactive prompts to choose a format and confirm the download. The default output directory is `Outputs` in the current working directory.
+
+### Choosing specific audio or video streams
+
+For a single video, options **5 (Audio only)** and **6 (Extract audio to MP3)** first show the available audio-only streams. Select the exact format ID shown in the list. The language and any original/default designation are displayed to help distinguish dubbed and original tracks. Option 6 converts the selected stream, not an automatically chosen track, to MP3.
+
+Option **7 (Video only)** shows only video-only streams and asks for the exact format ID. The list includes resolution, FPS, estimated size, bitrate, and codec.
+
+Option **2** also shows separate video-only and audio-only lists and asks for the two IDs independently. Press Enter at either prompt to use yt-dlp's best-available selector for that stream; options 5–7 require an explicit listed format ID.
+
+Manual format IDs are offered for a single video. Playlist and text-file URL-list downloads use automatic stream selection per item because different entries can expose different format IDs and languages. In that mode, options 5–7 still select audio-only, MP3 audio, or video-only behavior, respectively, but yt-dlp chooses the best matching stream for each entry.
 
 ### Example URL list
 
@@ -139,7 +152,7 @@ The script is designed for Python 3.9+ on Windows and Linux. It avoids PowerShel
 
 It is intended to work with Windows 11, Windows 10 consoles (including older console configurations), and common Linux terminals. Terminal font and code-page settings can still affect how a particular console displays Unicode characters; downloaded filenames are passed through Python/yt-dlp as Unicode.
 
-macOS may also work, but is not a specifically tested target for this initial release.
+macOS may also work, but is not a specifically tested target for this release.
 
 ## Updating yt-dlp
 
@@ -186,4 +199,4 @@ The code was written using web version of ChatGPT 😁.
 
 ---
 
-**Project status:** Version `v1.2.0`. See [CHANGELOG.md](CHANGELOG.md) for release history. Bug reports and suggestions are welcome via GitHub Issues.
+**Project status:** Version `v1.3.0`. See [CHANGELOG.md](CHANGELOG.md) for release history. Bug reports and suggestions are welcome via GitHub Issues.
