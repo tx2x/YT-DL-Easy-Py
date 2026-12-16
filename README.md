@@ -16,6 +16,12 @@ YT-DL Easy Py makes common video and playlist downloads easier to configure with
   - Video formats using AV1 (`av01`), H.264 (`avc1`), and VP9 (`vp9`/`vp09`) receive distinct colors.
   - For manual stream selection, format metadata is read from yt-dlp's JSON output and displayed in separate, aligned audio-only and video-only tables. Audio tracks marked `original` or `default` are highlighted in green; AV1, H.264, and VP9 video codecs use distinct colors.
 - The script does not infer an original language: it highlights only original/default designations supplied by yt-dlp.
+- Distinct output filenames for selected streams:
+  - Audio-only and MP3 downloads append the selected format ID, language, and source audio codec (for example, `-251-6-Russian-Opus`).
+  - Video-only downloads append the selected format ID, resolution, and codec (for example, `-398-720p-av1`).
+  - Video + audio downloads append only the selected audio language (for example, `-Russian`).
+  - In playlist / multi-URL automatic mode, yt-dlp output-template fields are used to add per-item format and language metadata.
+- In single-video mode, the single-file option checks whether the video actually offers a pre-merged format. If none exists, the script explains why and offers to return to the format menu instead of starting a download that is guaranteed to fail. In playlist / multi-URL mode, the best pre-merged format is requested for each item; items without one may fail individually.
 - After each session, choose whether to start another download; the default is **No** (press Enter to exit).
 - Interactive format choices:
   - Best available video and audio streams (automatic selection).
@@ -88,6 +94,10 @@ Enter a video URL, playlist URL, or path to a text file containing URLs. Follow 
 For a single video, options **5 (Audio only)** and **6 (Extract audio to MP3)** first show the available audio-only streams. Select the exact format ID shown in the list. The language and any original/default designation are displayed to help distinguish dubbed and original tracks. Option 6 converts the selected stream, not an automatically chosen track, to MP3.
 
 Option **7 (Video only)** shows only video-only streams and asks for the exact format ID. The list includes resolution, FPS, estimated size, bitrate, and codec.
+
+In single-video mode, option **3 (Best single-file format)** selects a format that already contains both video and audio. If the source exposes only separate streams, the script does not silently merge them: it explains that no single-file format is available and lets you return to the format menu. In playlist / multi-URL mode, yt-dlp applies the single-file selector to each item; an item without a pre-merged format cannot be downloaded using this option.
+
+Selected stream downloads use informative filename suffixes. For video + audio downloads, only the audio language is appended so the result remains compact.
 
 Option **2** also shows separate video-only and audio-only lists and asks for the two IDs independently. Press Enter at either prompt to use yt-dlp's best-available selector for that stream; options 5–7 require an explicit listed format ID.
 
@@ -199,4 +209,4 @@ The code was written using web version of ChatGPT 😁.
 
 ---
 
-**Project status:** Version `v1.3.0`. See [CHANGELOG.md](CHANGELOG.md) for release history. Bug reports and suggestions are welcome via GitHub Issues.
+**Project status:** Version `v1.4.0`. See [CHANGELOG.md](CHANGELOG.md) for release history. Bug reports and suggestions are welcome via GitHub Issues.

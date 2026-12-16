@@ -2,6 +2,27 @@
 
 All notable changes to YT-DL Easy Py are documented in this file.
 
+## [1.4.0]
+
+### Added
+- Added informative filename suffixes for standalone audio downloads: format ID, language, and source codec (for example, `-251-6-Russian-Opus`).
+- Added informative filename suffixes for standalone video downloads: format ID, vertical resolution, and codec (for example, `-398-720p-av1`).
+- Added the selected audio language to video + audio filenames without adding redundant video format details (for example, `-Russian`).
+- Added per-item metadata-based suffixes for automatic playlist and multiple-URL downloads.
+
+### Fixed
+- Fixed option 3 (Best single-file format, single-video mode) failing with `Requested format is not available` when a source has no pre-merged audio/video format.
+- In single-video mode, option 3 now checks available formats before starting. If no pre-merged format exists, the user is informed and can return to the format menu to choose a mode that downloads separate streams.
+
+### Changed
+- Single-video option 3 selects an available muxed format ID instead of blindly requesting the `b` selector.
+- Updated README and release notes with the filename conventions and single-file format availability behavior.
+
+### Notes
+- Filename language and codec values depend on metadata supplied by the extractor. Missing language metadata is represented as `Unknown`.
+- Playlist / multi-URL output templates use yt-dlp's per-item metadata fields; language may appear as the extractor's language code in those automatic batch filenames.
+- Playlist / multi-URL option 3 remains a strict per-item single-file selection. Items without a pre-merged A/V format may fail individually; it does not silently merge separate streams.
+
 ## [1.3.0]
 
 ### Fixed

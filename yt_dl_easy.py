@@ -5,7 +5,7 @@ import argparse, json, os, re, shlex, shutil, subprocess, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-APP, VERSION = "YT-DL Easy Py", "1.3.0"
+APP, VERSION = "YT-DL Easy Py", "1.4.0"
 
 class UI:
     def __init__(self, color=True):
@@ -70,9 +70,12 @@ def read_urls(path):
     with path.open(encoding="utf-8-sig") as f:
         return [x.strip() for x in f if x.strip() and not x.lstrip().startswith("#")]
 
-def fetch_video_info(exe, url, ui):
-    """Fetch one video's metadata as JSON so stream selection is reliable."""
-    command = [exe, "--no-warnings", "--no-playlist", "--dump-single-json", "--skip-download", url]
+def fetch_video_info(exe, url, ui, format_selector=None, quiet=False):
+    """Fetch one video's metadata as JSON, optionally resolving a format selector."""
+    command = [exe, "--no-warnings", "--no-playlist"]
+    if format_selector:
+        command += ["-f", format_selector]
+    command += ["--dump-single-json", "--skip-download", url]
     try:
         result = subprocess.run(
             command,
@@ -84,24 +87,28 @@ def fetch_video_info(exe, url, ui):
             check=False,
         )
     except OSError as exc:
-        ui.error(f"Could not retrieve format information: {exc}")
+        if not quiet:
+            ui.error(f"Could not retrieve format information: {exc}")
         return None
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
-        ui.error("yt-dlp could not retrieve video information.")
-        if detail:
-            print(detail[-1800:])
+        if not quiet:
+            ui.error("yt-dlp could not retrieve video information.")
+            if detail:
+                print(detail[-1800:])
         return None
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        ui.error(f"Could not parse yt-dlp's JSON format information: {exc}")
-        detail = (result.stderr or result.stdout or "").strip()
-        if detail:
-            print(detail[-1800:])
+        if not quiet:
+            ui.error(f"Could not parse yt-dlp's JSON format information: {exc}")
+            detail = (result.stderr or result.stdout or "").strip()
+            if detail:
+                print(detail[-1800:])
         return None
     if not isinstance(data, dict):
-        ui.error("yt-dlp returned an unexpected video information structure.")
+        if not quiet:
+            ui.error("yt-dlp returned an unexpected video information structure.")
         return None
     return data
 
@@ -111,7 +118,7 @@ def _stream_is_missing(codec):
 
 
 def get_stream_formats(info, stream_type):
-    """Return strictly audio-only or video-only formats, never mixed A/V files."""
+    """Return audio-only, video-only, or muxed A/V formats."""
     formats = info.get("formats") or []
     selected = []
     for item in formats:
@@ -122,6 +129,8 @@ def get_stream_formats(info, stream_type):
         if stream_type == "audio" and has_audio and not has_video:
             selected.append(item)
         elif stream_type == "video" and has_video and not has_audio:
+            selected.append(item)
+        elif stream_type == "combined" and has_video and has_audio:
             selected.append(item)
     return selected
 
@@ -211,6 +220,108 @@ def _audio_codec_label(codec):
     return codec, None
 
 
+def _safe_filename_token(value, fallback="Unknown"):
+    """Turn format metadata into a compact, cross-platform filename component."""
+    value = str(value or "").strip()
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", value)
+    value = re.sub(r"\s+", "-", value)
+    value = re.sub(r"-+", "-", value).strip(" .-_")
+    return value or fallback
+
+
+def _audio_language_name(fmt):
+    value = fmt.get("language")
+    if value:
+        value = _language_label(value)
+    else:
+        # format_note sometimes includes a spoken-language label, but can also
+        # contain unrelated values such as "medium" or "DASH". Do not mistake
+        # those values for a language in the filename.
+        note = str(fmt.get("format_note") or "")
+        candidate = re.split(r"(?i)\b(?:original|default)\b", note, maxsplit=1)[0]
+        candidate = candidate.split(",", 1)[0].strip()
+        known_names = {
+            "russian", "english", "english (us)", "english (uk)",
+            "english (australia)", "ukrainian", "german", "french",
+            "spanish", "italian", "portuguese", "portuguese (brazil)",
+            "japanese", "korean", "chinese", "chinese (simplified)",
+            "chinese (traditional)", "polish", "turkish", "dutch", "arabic", "hindi",
+        }
+        if candidate.lower() in known_names or re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})?", candidate.lower()):
+            value = _language_label(candidate)
+        else:
+            value = "Unknown"
+    value = re.sub(r"(?i)\s*(?:original|default)\b.*$", "", str(value)).strip()
+    return _safe_filename_token(value)
+
+
+def audio_filename_suffix(fmt):
+    fmt_id = _safe_filename_token(fmt.get("format_id"))
+    language = _audio_language_name(fmt)
+    codec, _ = _audio_codec_label(fmt.get("acodec"))
+    codec = _safe_filename_token(codec)
+    return f"-{fmt_id}-{language}-{codec}"
+
+
+def video_filename_suffix(fmt):
+    fmt_id = _safe_filename_token(fmt.get("format_id"))
+    height = fmt.get("height")
+    if not isinstance(height, (int, float)) or height <= 0:
+        resolution = str(fmt.get("resolution") or "")
+        match = re.search(r"x(\d+)", resolution)
+        height = int(match.group(1)) if match else None
+    resolution_tag = f"{int(height)}p" if isinstance(height, (int, float)) and height > 0 else "Unknown-resolution"
+    codec, _ = _video_codec_label(fmt.get("vcodec"))
+    codec = _safe_filename_token(codec).lower()
+    return f"-{fmt_id}-{resolution_tag}-{codec}"
+
+
+def av_filename_suffix(fmt):
+    """Only add the chosen audio language when saving a video+audio file."""
+    return "-" + _audio_language_name(fmt)
+
+
+def _selected_audio_format(info):
+    """Find the audio component from yt-dlp's resolved or sorted format metadata."""
+    requested = info.get("requested_formats") or []
+    # Prefer an audio-only component when yt-dlp resolved a separate A/V pair.
+    for fmt in requested:
+        if (isinstance(fmt, dict)
+                and not _stream_is_missing(fmt.get("acodec"))
+                and _stream_is_missing(fmt.get("vcodec"))):
+            return fmt
+    for fmt in requested:
+        if isinstance(fmt, dict) and not _stream_is_missing(fmt.get("acodec")):
+            return fmt
+    if not _stream_is_missing(info.get("acodec")):
+        return info
+    # Some yt-dlp versions/extractors omit requested_formats from JSON output.
+    # Their formats list is sorted by yt-dlp's preference, best first at the end.
+    audio_only = get_stream_formats(info, "audio")
+    if audio_only:
+        return audio_only[-1]
+    muxed = get_stream_formats(info, "combined")
+    return muxed[-1] if muxed else None
+
+
+def _auto_av_filename_suffix(exe, url, selector, ui):
+    """Resolve the actual audio language selected by yt-dlp for a single video."""
+    selected_info = fetch_video_info(exe, url, ui, format_selector=selector, quiet=True)
+    audio_fmt = _selected_audio_format(selected_info) if selected_info else None
+    if audio_fmt:
+        return av_filename_suffix(audio_fmt)
+    # This template fallback is useful for extractors whose simulated JSON does
+    # not expose requested_formats even though the download will resolve it.
+    return "-%(requested_formats.1.language,language|Unknown)s"
+
+
+def build_output_template(output_dir, playlist_mode, file_mode, suffix=""):
+    if playlist_mode and not file_mode:
+        name = "%(playlist_index)03d - %(title)s" + suffix + ".%(ext)s"
+        return str(output_dir / "%(playlist_title)s" / name)
+    return str(output_dir / ("%(title)s" + suffix + ".%(ext)s"))
+
+
 def display_stream_formats(formats, stream_type, ui):
     """Print a compact aligned table derived from JSON metadata."""
     if stream_type == "audio":
@@ -282,64 +393,91 @@ def select_format(exe, url, ui, allow_manual=True):
         print("  Note: playlist / URL-list mode uses automatic stream selection per item.")
     c = choice("Select format [1]: ", set("1234567"), "1")
 
-    mapping = {
-        "1": (["-f", "bv*+ba/b"], "Best available video + audio"),
-        "3": (["-f", "b"], "Best single-file format"),
-        "4": (["-f", "bv*+ba/b", "--merge-output-format", "mp4"], "Best video + audio (MP4)"),
-    }
-    if c in mapping:
-        return mapping[c]
+    av_selector = "bv*+ba/b"
+    if c == "1":
+        suffix = _auto_av_filename_suffix(exe, url, av_selector, ui) if allow_manual else "-%(requested_formats.1.language,language|Unknown)s"
+        return ["-f", av_selector], "Best available video + audio", suffix
+    if c == "4":
+        suffix = _auto_av_filename_suffix(exe, url, av_selector, ui) if allow_manual else "-%(requested_formats.1.language,language|Unknown)s"
+        return ["-f", av_selector, "--merge-output-format", "mp4"], "Best video + audio (MP4)", suffix
 
-    # A stream ID is meaningful only for one specific video. In playlists, each
-    # entry can expose different IDs, so yt-dlp must select a suitable stream per item.
+    if c == "3":
+        if not allow_manual:
+            # Keep the promise of a pre-merged/single-file download for each item.
+            return ["-f", "b"], "Best single-file format", "-%(language|Unknown)s"
+        info = fetch_video_info(exe, url, ui)
+        if not info:
+            return None, None, None
+        combined = get_stream_formats(info, "combined")
+        if not combined:
+            ui.error("No single-file format containing both video and audio is available for this video.")
+            ui.info("This option cannot merge separate streams. Choose option 1 or 2 to download both streams, or cancel.")
+            if yes_no("Return to the format menu?", default=True):
+                return select_format(exe, url, ui, allow_manual=True)
+            return None, None, None
+        # yt-dlp returns its format list sorted from lower to higher preference;
+        # the last matching entry is therefore its best available muxed format.
+        best_muxed = combined[-1]
+        suffix = av_filename_suffix(best_muxed)
+        return ["-f", str(best_muxed.get("format_id"))], "Best single-file format", suffix
+
+    if c not in {"2", "5", "6", "7"}:
+        return None, None, None
+
     if not allow_manual:
         automatic = {
-            "2": (["-f", "bv*+ba/b"], "Best video + audio (automatic per item)"),
-            "5": (["-f", "bestaudio"], "Best audio stream (automatic per item)"),
-            "6": (["-f", "bestaudio", "-x", "--audio-format", "mp3"], "Best audio to MP3 (automatic per item)"),
-            "7": (["-f", "bestvideo"], "Best video stream (automatic per item)"),
+            "2": (["-f", "bv*+ba/b"], "Best video + audio (automatic per item)", "-%(requested_formats.1.language,language|Unknown)s"),
+            "5": (["-f", "bestaudio"], "Best audio stream (automatic per item)", "-%(format_id)s-%(language|Unknown)s-%(acodec)s"),
+            "6": (["-f", "bestaudio", "-x", "--audio-format", "mp3"], "Best audio to MP3 (automatic per item)", "-%(format_id)s-%(language|Unknown)s-%(acodec)s"),
+            "7": (["-f", "bestvideo"], "Best video stream (automatic per item)", "-%(format_id)s-%(height&{}p|Unknown)s-%(vcodec)s"),
         }
         return automatic[c]
 
     info = fetch_video_info(exe, url, ui)
     if not info:
-        return None, None
+        return None, None, None
 
     if c == "2":
         video_formats = get_stream_formats(info, "video")
         audio_formats = get_stream_formats(info, "audio")
         if not video_formats or not audio_formats:
             ui.error("Could not find both video-only and audio-only formats for this video.")
-            return None, None
+            return None, None, None
         display_stream_formats(video_formats, "video", ui)
         video_id = ask_stream_id("Video format ID", video_formats, default="bestvideo")
         if video_id is None:
             ui.info("Format selection cancelled.")
-            return None, None
+            return None, None, None
         display_stream_formats(audio_formats, "audio", ui)
         audio_id = ask_stream_id("Audio format ID", audio_formats, default="bestaudio")
         if audio_id is None:
             ui.info("Format selection cancelled.")
-            return None, None
-        return ["-f", f"{video_id}+{audio_id}"], f"Video {video_id} + audio {audio_id}"
+            return None, None, None
+        audio_fmt = next((item for item in audio_formats if str(item.get("format_id")) == audio_id), None)
+        if audio_fmt is None and audio_id == "bestaudio" and audio_formats:
+            audio_fmt = audio_formats[-1]
+        suffix = av_filename_suffix(audio_fmt or {})
+        return ["-f", f"{video_id}+{audio_id}"], f"Video {video_id} + audio {audio_id}", suffix
 
     stream_type = "audio" if c in {"5", "6"} else "video"
     formats = get_stream_formats(info, stream_type)
     if not formats:
         ui.error(f"No {stream_type}-only formats were found for this video.")
         ui.info("Try updating yt-dlp. You can also inspect the available formats with: yt-dlp -F URL")
-        return None, None
+        return None, None, None
     display_stream_formats(formats, stream_type, ui)
     selected_id = ask_stream_id("Audio format ID" if stream_type == "audio" else "Video format ID", formats)
     if selected_id is None:
         ui.info("Format selection cancelled.")
-        return None, None
+        return None, None, None
+    selected_fmt = next((item for item in formats if str(item.get("format_id")) == selected_id), None)
 
     if c == "5":
-        return ["-f", selected_id], f"Audio only (format {selected_id})"
+        return ["-f", selected_id], f"Audio only (format {selected_id})", audio_filename_suffix(selected_fmt or {})
     if c == "6":
-        return ["-f", selected_id, "-x", "--audio-format", "mp3"], f"Audio to MP3 (format {selected_id})"
-    return ["-f", selected_id], f"Video only (format {selected_id})"
+        return ["-f", selected_id, "-x", "--audio-format", "mp3"], f"Audio to MP3 (format {selected_id})", audio_filename_suffix(selected_fmt or {})
+    return ["-f", selected_id], f"Video only (format {selected_id})", video_filename_suffix(selected_fmt or {})
+
 
 def run_session(a, ui):
     exe=resolve_exe(a.exe)
@@ -379,13 +517,13 @@ def run_session(a, ui):
     if len(urls)>1: playlist_mode=True
     single_video=len(urls)==1 and not playlist_mode
     if single_video:
-        fmt,label=select_format(exe, urls[0], ui, allow_manual=True)
+        fmt,label,filename_suffix=select_format(exe, urls[0], ui, allow_manual=True)
     else:
         print("\nPlaylist / URL-list mode: the chosen format rule applies to every item.")
         if yes_no("Customize the format?",default=True):
-            fmt,label=select_format(exe, urls[0], ui, allow_manual=False)
+            fmt,label,filename_suffix=select_format(exe, urls[0], ui, allow_manual=False)
         else:
-            fmt,label=["-f","bv*+ba/b"],"Best quality"
+            fmt,label,filename_suffix=["-f","bv*+ba/b"],"Best quality","-%(requested_formats.1.language,language|Unknown)s"
     if not fmt or not label:
         ui.info("Download cancelled before starting.")
         return 0
@@ -395,8 +533,8 @@ def run_session(a, ui):
     if ffmpeg: cmd += ["--ffmpeg-location",ffmpeg]
     if playlist_mode: cmd += ["--yes-playlist"]
     elif playlist_from_url(urls[0]): cmd += ["--no-playlist"]
-    template=str(out/"%(playlist_title)s"/"%(playlist_index)03d - %(title)s.%(ext)s") if (not file_mode and playlist_mode) else str(out/"%(title)s.%(ext)s")
-    cmd += ["-o",template]+fmt
+    template = build_output_template(out, playlist_mode, file_mode, filename_suffix)
+    cmd += ["-o", template] + fmt
     if a.options:
         try: cmd += shlex.split(a.options,posix=(os.name!="nt"))
         except ValueError as e: ui.error(f"Cannot parse --options: {e}"); return 1
